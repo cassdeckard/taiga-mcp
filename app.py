@@ -132,6 +132,25 @@ async def _require_project_id(client, provided: int | None) -> int:
     return resolved
 
 
+async def _resolve_project_scope(
+    client,
+    *,
+    project_id: int | None,
+    project_slug: str | None = None,
+) -> int:
+    """Resolve a project id: explicit `project_id`, or `project_slug` via API, or env (TAIGA_PROJECT_*)."""
+
+    if project_id is not None:
+        return int(project_id)
+    if project_slug is not None and str(project_slug).strip():
+        project = await client.get_project_by_slug(str(project_slug).strip())
+        rid = project.get("id")
+        if not isinstance(rid, int):
+            raise TaigaAPIError("Unable to resolve project id from project_slug")
+        return int(rid)
+    return await _require_project_id(client, None)
+
+
 def _get_transport_security_settings() -> TransportSecuritySettings | None:
     # FastMCP enables DNS-rebinding protection automatically when host is localhost.
     # In container environments (Azure Container Apps ingress), the Host header will
@@ -758,6 +777,13 @@ async def _create_story_action(request: Request) -> JSONResponse:
         except (TypeError, ValueError):
             return _error_response("assigned_to must be an integer", 400)
 
+    swimlane = data.get("swimlane")
+    if swimlane is not None:
+        try:
+            swimlane = int(swimlane)
+        except (TypeError, ValueError):
+            return _error_response("swimlane must be an integer", 400)
+
     try:
         story = await _call_taiga(
             lambda client: _create_story_with_client(
@@ -768,6 +794,7 @@ async def _create_story_action(request: Request) -> JSONResponse:
                 status=status,
                 tags=tags,
                 assigned_to=assigned_to,
+                swimlane=swimlane,
             )
         )
     except TaigaAPIError as exc:
@@ -782,6 +809,7 @@ async def _create_story_action(request: Request) -> JSONResponse:
         "subject",
         "project",
         "status",
+        "swimlane",
         "description",
         "assigned_to",
         "tags",
@@ -800,6 +828,7 @@ async def _create_story_with_client(
     status: int | str | None,
     tags: list[str] | None,
     assigned_to: int | None,
+    swimlane: int | None = None,
 ) -> dict[str, Any]:
     status_id = await _resolve_user_story_status_id(client, project_id, status)
     payload: dict[str, Any] = {
@@ -814,6 +843,8 @@ async def _create_story_with_client(
         payload["tags"] = tags
     if assigned_to is not None:
         payload["assigned_to"] = assigned_to
+    if swimlane is not None:
+        payload["swimlane"] = swimlane
     return await client.create_user_story(payload)
 
 
@@ -924,6 +955,16 @@ async def _update_story_action(request: Request) -> JSONResponse:
 
             payload["points"] = normalized
 
+    if "swimlane" in data:
+        sw = data["swimlane"]
+        if sw is None:
+            payload["swimlane"] = None
+        else:
+            try:
+                payload["swimlane"] = _parse_int(sw, "swimlane")
+            except ValueError as exc:
+                return _error_response(str(exc), 400)
+
     status_present = "status" in data
     status_value = data.get("status") if status_present else None
     if status_present and status_value is None:
@@ -953,6 +994,7 @@ async def _update_story_action(request: Request) -> JSONResponse:
         "subject",
         "project",
         "status",
+        "swimlane",
         "description",
         "assigned_to",
         "tags",
@@ -1662,6 +1704,282 @@ async def _delete_issue_action(request: Request) -> JSONResponse:
     return JSONResponse({"deleted": {"issue_id": issue_id}})
 
 
+def _resolve_project_id_param_or_env(request: Request) -> tuple[int | None, JSONResponse | None]:
+    """Single project_id from query or TAIGA_* env / slug, matching list-epics semantics."""
+
+    project_id_param = request.query_params.get("project_id")
+    slug = request.query_params.get("slug")
+    if not project_id_param:
+        env_project_id = os.getenv("TAIGA_PROJECT_ID")
+        if env_project_id:
+            try:
+                return int(env_project_id), None
+            except ValueError:
+                return None, _error_response("TAIGA_PROJECT_ID must be an integer", 500)
+        slug_to_use = slug or os.getenv("TAIGA_PROJECT_SLUG")
+        if not slug_to_use:
+            return None, _error_response(
+                "project_id is required (or configure TAIGA_PROJECT_ID / TAIGA_PROJECT_SLUG)",
+                400,
+            )
+        return None, None  # signal caller to resolve via slug
+    try:
+        return int(project_id_param), None
+    except ValueError:
+        return None, _error_response("project_id must be an integer", 400)
+
+
+_WIKI_LIST_KEEP = (
+    "id",
+    "slug",
+    "project",
+    "subject",
+    "version",
+    "created_date",
+    "modified_date",
+)
+_WIKI_FULL_KEEP = _WIKI_LIST_KEEP + ("content",)
+
+
+async def _list_wiki_action(request: Request) -> JSONResponse:
+    if (error := _verify_api_key(request)) is not None:
+        return error
+
+    pid, err = _resolve_project_id_param_or_env(request)
+    if err is not None:
+        return err
+    if pid is not None:
+        project_id = pid
+    else:
+        slug = request.query_params.get("slug") or os.getenv("TAIGA_PROJECT_SLUG")
+        if not slug:
+            return _error_response(
+                "project_id is required (or configure TAIGA_PROJECT_ID / TAIGA_PROJECT_SLUG)",
+                400,
+            )
+        try:
+            project = await _call_taiga(lambda client: client.get_project_by_slug(slug))
+        except TaigaAPIError as exc:
+            return _error_response(str(exc), 400)
+        except Exception:  # pragma: no cover
+            logger.exception("Unexpected error while resolving project slug for wiki list")
+            return _error_response("Internal server error", 500)
+        project_raw = project.get("id")
+        if not isinstance(project_raw, int):
+            return _error_response("Unable to resolve project_id from slug", 500)
+        project_id = int(project_raw)
+
+    try:
+        pages = await _call_taiga(lambda client, pid=project_id: client.list_wiki_pages(pid))
+    except TaigaAPIError as exc:
+        return _error_response(str(exc), 400)
+    except Exception:  # pragma: no cover
+        logger.exception("Unexpected error while listing wiki pages")
+        return _error_response("Internal server error", 500)
+
+    return JSONResponse(
+        {
+            "wiki_pages": [
+                _slice(p, _WIKI_LIST_KEEP) for p in pages if isinstance(p, dict)
+            ]
+        }
+    )
+
+
+async def _get_wiki_action(request: Request) -> JSONResponse:
+    if (error := _verify_api_key(request)) is not None:
+        return error
+    raw = request.query_params.get("wiki_page_id")
+    if not raw:
+        return _error_response("wiki_page_id is required", 400)
+    try:
+        wiki_id = int(raw)
+    except ValueError:
+        return _error_response("wiki_page_id must be an integer", 400)
+    try:
+        page = await _call_taiga(lambda client: client.get_wiki_page(wiki_id))
+    except TaigaAPIError as exc:
+        return _error_response(str(exc), 400)
+    except Exception:  # pragma: no cover
+        logger.exception("Unexpected error while getting wiki page")
+        return _error_response("Internal server error", 500)
+    return JSONResponse({"wiki_page": _slice(page, _WIKI_FULL_KEEP)})
+
+
+async def _get_wiki_by_slug_action(request: Request) -> JSONResponse:
+    if (error := _verify_api_key(request)) is not None:
+        return error
+    wikipage_slug = request.query_params.get("wikipage_slug") or request.query_params.get("slug")
+    if not wikipage_slug:
+        return _error_response("wikipage_slug is required (alias: slug for the wiki page)", 400)
+
+    project_id_param = request.query_params.get("project_id")
+    project_slug = request.query_params.get("project_slug")
+    if project_id_param:
+        try:
+            resolved_id = int(project_id_param)
+        except ValueError:
+            return _error_response("project_id must be an integer", 400)
+    elif project_slug or os.getenv("TAIGA_PROJECT_SLUG"):
+        pslug = project_slug or os.getenv("TAIGA_PROJECT_SLUG")
+        assert pslug
+        try:
+            project = await _call_taiga(lambda client, s=pslug: client.get_project_by_slug(s))
+        except TaigaAPIError as exc:
+            return _error_response(str(exc), 400)
+        except Exception:  # pragma: no cover
+            logger.exception("Unexpected error while resolving project for wiki by_slug")
+            return _error_response("Internal server error", 500)
+        pr = project.get("id")
+        if not isinstance(pr, int):
+            return _error_response("Unable to resolve project_id from project slug", 500)
+        resolved_id = int(pr)
+    else:
+        env_project_id = os.getenv("TAIGA_PROJECT_ID")
+        if not env_project_id:
+            return _error_response(
+                "project_id, project_slug, or TAIGA_PROJECT_ID / TAIGA_PROJECT_SLUG is required",
+                400,
+            )
+        try:
+            resolved_id = int(env_project_id)
+        except ValueError:
+            return _error_response("TAIGA_PROJECT_ID must be an integer", 500)
+
+    try:
+        page = await _call_taiga(
+            lambda client, pid=resolved_id, s=wikipage_slug: client.get_wiki_page_by_slug(
+                project_id=pid, slug=s
+            )
+        )
+    except TaigaAPIError as exc:
+        return _error_response(str(exc), 400)
+    except Exception:  # pragma: no cover
+        logger.exception("Unexpected error while getting wiki by slug")
+        return _error_response("Internal server error", 500)
+    return JSONResponse({"wiki_page": _slice(page, _WIKI_FULL_KEEP)})
+
+
+async def _update_wiki_with_client(
+    client,
+    *,
+    wiki_id: int,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    update_payload = dict(payload)
+    existing = await client.get_wiki_page(wiki_id)
+    if "version" not in update_payload:
+        version = existing.get("version")
+        if version is None:
+            raise TaigaAPIError("Unable to resolve version for wiki page update")
+        try:
+            update_payload["version"] = int(version)
+        except (TypeError, ValueError):
+            raise TaigaAPIError("Unable to resolve version for wiki page update") from None
+    return await client.update_wiki_page(wiki_id, update_payload)
+
+
+async def _create_wiki_action(request: Request) -> JSONResponse:
+    if (error := _verify_api_key(request)) is not None:
+        return error
+    data, parse_error = await _get_json_body(request)
+    if parse_error:
+        return parse_error
+    assert data is not None
+    for field in ("project_id", "slug", "content"):
+        if field not in data:
+            return _error_response(f"Field '{field}' is required", 400)
+    try:
+        project_id = int(data["project_id"])
+    except (TypeError, ValueError):
+        return _error_response("project_id must be an integer", 400)
+    if not isinstance(data["slug"], str):
+        return _error_response("slug must be a string", 400)
+    if not isinstance(data["content"], str):
+        return _error_response("content must be a string", 400)
+    payload: dict[str, Any] = {
+        "project": project_id,
+        "slug": data["slug"],
+        "content": data["content"],
+    }
+    if "watchers" in data and data["watchers"] is not None:
+        if not isinstance(data["watchers"], list):
+            return _error_response("watchers must be a list", 400)
+        payload["watchers"] = data["watchers"]
+    try:
+        page = await _call_taiga(lambda client: client.create_wiki_page(payload))
+    except TaigaAPIError as exc:
+        return _error_response(str(exc), 400)
+    except Exception:  # pragma: no cover
+        logger.exception("Unexpected error while creating wiki page")
+        return _error_response("Internal server error", 500)
+    return JSONResponse({"wiki_page": _slice(page, _WIKI_FULL_KEEP)})
+
+
+async def _update_wiki_action(request: Request) -> JSONResponse:
+    if (error := _verify_api_key(request)) is not None:
+        return error
+    data, parse_error = await _get_json_body(request)
+    if parse_error:
+        return parse_error
+    assert data is not None
+    if "wiki_page_id" not in data:
+        return _error_response("Field 'wiki_page_id' is required", 400)
+    try:
+        wiki_id = int(data["wiki_page_id"])
+    except (TypeError, ValueError):
+        return _error_response("wiki_page_id must be an integer", 400)
+    payload: dict[str, Any] = {}
+    if "content" in data and data["content"] is not None:
+        payload["content"] = data["content"]
+    if "subject" in data and data["subject"] is not None:
+        payload["subject"] = data["subject"]
+    if "slug" in data and data["slug"] is not None:
+        payload["slug"] = data["slug"]
+    if "version" in data and data["version"] is not None:
+        try:
+            payload["version"] = int(data["version"])
+        except (TypeError, ValueError):
+            return _error_response("version must be an integer", 400)
+    if not payload:
+        return _error_response("At least one of content, subject, slug, or version must be provided", 400)
+    try:
+        page = await _call_taiga(
+            lambda client: _update_wiki_with_client(client, wiki_id=wiki_id, payload=payload)
+        )
+    except TaigaAPIError as exc:
+        return _error_response(str(exc), 400)
+    except Exception:  # pragma: no cover
+        logger.exception("Unexpected error while updating wiki page")
+        return _error_response("Internal server error", 500)
+    return JSONResponse({"wiki_page": _slice(page, _WIKI_FULL_KEEP)})
+
+
+async def _delete_wiki_action(request: Request) -> JSONResponse:
+    if (error := _verify_api_key(request)) is not None:
+        return error
+    if not DESTRUCTIVE_ENABLED:
+        return _destructive_disabled_response()
+    data, parse_error = await _get_json_body(request)
+    if parse_error:
+        return parse_error
+    assert data is not None
+    if "wiki_page_id" not in data:
+        return _error_response("Field 'wiki_page_id' is required", 400)
+    try:
+        wiki_id = int(data["wiki_page_id"])
+    except (TypeError, ValueError):
+        return _error_response("wiki_page_id must be an integer", 400)
+    try:
+        await _call_taiga(lambda client: client.delete_wiki_page(wiki_id))
+    except TaigaAPIError as exc:
+        return _error_response(str(exc), 400)
+    except Exception:  # pragma: no cover
+        logger.exception("Unexpected error while deleting wiki page")
+        return _error_response("Internal server error", 500)
+    return JSONResponse({"deleted": {"wiki_page_id": wiki_id}})
+
+
 @mcp.tool(
     name="taiga_projects_list",
     annotations=ToolAnnotations(openWorldHint=True, readOnlyHint=True, idempotentHint=True),
@@ -1776,6 +2094,7 @@ async def taiga_diagnostics(project_slug: str | None = None) -> dict[str, Any]:
 )
 async def taiga_epics_list(
     project_id: int | None = None,
+    project_slug: str | None = None,
     include_details: bool = False,
     page: int | None = None,
     page_size: int | None = None,
@@ -1784,6 +2103,7 @@ async def taiga_epics_list(
     
     Args:
         project_id: Taiga project ID
+        project_slug: Project slug (alternative to project_id; resolved via API)
         include_details: If True, include description and tags (default: False for minimal payload)
         page: Page number (1-indexed)
         page_size: Items per page (default/max: 50)
@@ -1793,7 +2113,9 @@ async def taiga_epics_list(
     effective_page_size = min(page_size or 50, 50)
     
     async with get_taiga_client() as client:
-        resolved_project_id = await _require_project_id(client, project_id)
+        resolved_project_id = await _resolve_project_scope(
+            client, project_id=project_id, project_slug=project_slug
+        )
         epics = await client.list_epics(resolved_project_id)
     
     # Minimal fields by default to avoid large payloads
@@ -1854,20 +2176,23 @@ async def taiga_epics_get(epic_id: int) -> dict[str, Any]:
 )
 async def taiga_epics_create(
     project_id: int | None = None,
+    project_slug: str | None = None,
     subject: str | None = None,
     description: str | None = None,
     tags: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create an epic in Taiga.
 
-    If project_id is omitted, resolves from TAIGA_PROJECT_ID / TAIGA_PROJECT_SLUG.
+    If project_id and project_slug are omitted, resolves from TAIGA_PROJECT_ID / TAIGA_PROJECT_SLUG.
     """
 
     if not subject:
         raise ValueError("subject is required")
 
     async with get_taiga_client() as client:
-        resolved_project_id = await _require_project_id(client, project_id)
+        resolved_project_id = await _resolve_project_scope(
+            client, project_id=project_id, project_slug=project_slug
+        )
         payload: dict[str, Any] = {
             "project": resolved_project_id,
             "subject": subject,
@@ -1993,6 +2318,7 @@ async def taiga_issues_get(issue_id: int) -> dict[str, Any]:
 )
 async def taiga_issues_create(
     project_id: int | None = None,
+    project_slug: str | None = None,
     subject: str | None = None,
     description: str | None = None,
     status: int | None = None,
@@ -2005,14 +2331,16 @@ async def taiga_issues_create(
     """Create an issue in Taiga.
 
     Note: status/priority/severity/type are numeric Taiga ids.
-    If project_id is omitted, resolves from TAIGA_PROJECT_ID / TAIGA_PROJECT_SLUG.
+    If project_id and project_slug are omitted, resolves from TAIGA_PROJECT_ID / TAIGA_PROJECT_SLUG.
     """
 
     if not subject:
         raise ValueError("subject is required")
 
     async with get_taiga_client() as client:
-        resolved_project_id = await _require_project_id(client, project_id)
+        resolved_project_id = await _resolve_project_scope(
+            client, project_id=project_id, project_slug=project_slug
+        )
         payload: dict[str, Any] = {
             "project": resolved_project_id,
             "subject": subject,
@@ -2233,6 +2561,7 @@ async def taiga_stories_get(user_story_id: int) -> dict[str, Any]:
 )
 async def taiga_stories_list(
     project_id: int | None = None,
+    project_slug: str | None = None,
     search: str | None = None,
     epic_id: int | None = None,
     tags: list[str] | None = None,
@@ -2245,7 +2574,9 @@ async def taiga_stories_list(
     effective_page_size = min(page_size or 50, 100) if page_size else 50
     
     async with get_taiga_client() as client:
-        resolved_project_id = await _require_project_id(client, project_id)
+        resolved_project_id = await _resolve_project_scope(
+            client, project_id=project_id, project_slug=project_slug
+        )
         stories = await client.list_user_stories(
             resolved_project_id,
             epic=epic_id,
@@ -2265,6 +2596,7 @@ async def taiga_stories_list(
         "tags",
         "status",
         "status_extra_info",
+        "swimlane",
         "assigned_to",
         "created_date",
         "modified_date",
@@ -2283,6 +2615,7 @@ async def taiga_stories_create(
     status: int | str | None = None,
     tags: list[str] | None = None,
     assigned_to: int | None = None,
+    swimlane: int | None = None,
 ) -> dict[str, Any]:
     """Create a user story in Taiga and return the created record."""
 
@@ -2300,6 +2633,8 @@ async def taiga_stories_create(
             payload["tags"] = tags
         if assigned_to is not None:
             payload["assigned_to"] = assigned_to
+        if swimlane is not None:
+            payload["swimlane"] = swimlane
 
         story = await client.create_user_story(payload)
 
@@ -2309,6 +2644,7 @@ async def taiga_stories_create(
         "subject",
         "project",
         "status",
+        "swimlane",
         "description",
         "assigned_to",
         "tags",
@@ -2334,6 +2670,7 @@ async def taiga_stories_update(
     epic_id: int | None | _UnsetType = UNSET,
     milestone_id: int | None | _UnsetType = UNSET,
     custom_attributes: dict[str, Any] | None | _UnsetType = UNSET,
+    swimlane: int | None | _UnsetType = UNSET,
     version: int | None | _UnsetType = UNSET,
 ) -> dict[str, Any]:
     """Update a Taiga user story with partial field semantics.
@@ -2341,6 +2678,8 @@ async def taiga_stories_update(
     Supports append-only operations:
     - append_description: Appends text to existing description (vs overwrite with description)
     - add_tags: Merges new tags with existing (vs overwrite with tags)
+
+    `swimlane` is the board swimlane id (e.g. Development row) when your project uses Kanban swimlanes.
     """
 
     async with get_taiga_client() as client:
@@ -2396,6 +2735,9 @@ async def taiga_stories_update(
             has_updates = True
         if custom_attributes is not UNSET:
             payload["custom_attributes"] = custom_attributes
+            has_updates = True
+        if swimlane is not UNSET:
+            payload["swimlane"] = swimlane
             has_updates = True
 
         if status is not UNSET:
@@ -2803,6 +3145,7 @@ async def taiga_stories_archive_or_close(
 )
 async def taiga_tasks_list(
     project_id: int | None | _UnsetType = UNSET,
+    project_slug: str | None | _UnsetType = UNSET,
     user_story_id: int | None | _UnsetType = UNSET,
     assigned_to: int | None | _UnsetType = UNSET,
     search: str | None | _UnsetType = UNSET,
@@ -2812,7 +3155,6 @@ async def taiga_tasks_list(
 ) -> dict[str, Any]:
     """List tasks with optional filters and pagination metadata."""
 
-    project_filter = None if project_id is UNSET else project_id
     user_story_filter = None if user_story_id is UNSET else user_story_id
     assigned_filter = None if assigned_to is UNSET else assigned_to
     search_filter = None if search is UNSET else search
@@ -2820,13 +3162,22 @@ async def taiga_tasks_list(
     page_size_filter = None if page_size is UNSET else page_size
 
     async with get_taiga_client() as client:
+        if project_id is not UNSET:
+            project_filter: int | None = project_id
+        elif project_slug is not UNSET and project_slug is not None and str(project_slug).strip():
+            project_filter = await _resolve_project_scope(
+                client, project_id=None, project_slug=str(project_slug).strip()
+            )
+        else:
+            project_filter = None
+
         resolved_status: int | None = None
         if status is not UNSET:
             if status is None:
                 resolved_status = None
             elif isinstance(status, str):
                 if project_filter is None:
-                    raise ValueError("project_id is required when filtering by status name")
+                    raise ValueError("project_id or project_slug is required when filtering by status name")
                 try:
                     project_for_status = int(project_filter)
                 except (TypeError, ValueError):
@@ -2889,13 +3240,21 @@ async def taiga_tasks_get(task_id: int) -> dict[str, Any]:
 )
 async def taiga_users_list(
     project_id: int | None | _UnsetType = UNSET,
+    project_slug: str | None | _UnsetType = UNSET,
     search: str | None | _UnsetType = UNSET,
 ) -> list[dict[str, Any]]:
     """List Taiga users to support ID resolution."""
 
-    project_filter = None if project_id is UNSET else project_id
     search_filter = None if search is UNSET else search
     async with get_taiga_client() as client:
+        if project_id is not UNSET:
+            project_filter: int | None = project_id
+        elif project_slug is not UNSET and project_slug is not None and str(project_slug).strip():
+            project_filter = await _resolve_project_scope(
+                client, project_id=None, project_slug=str(project_slug).strip()
+            )
+        else:
+            project_filter = None
         try:
             users = await client.list_users(search=search_filter or None, project_id=project_filter)
         except TaigaAPIError as exc:
@@ -2930,11 +3289,150 @@ async def taiga_users_list(
 
 
 @mcp.tool(
+    name="taiga_wiki_list",
+    annotations=ToolAnnotations(openWorldHint=True, readOnlyHint=True, idempotentHint=True),
+)
+async def taiga_wiki_list(
+    project_id: int | None = None,
+    project_slug: str | None = None,
+) -> list[dict[str, Any]]:
+    """List wiki pages for a project. List response omits full page content; use get or get_by_slug for body."""
+
+    async with get_taiga_client() as client:
+        resolved = await _resolve_project_scope(
+            client, project_id=project_id, project_slug=project_slug
+        )
+        pages = await client.list_wiki_pages(resolved)
+    return [_slice(p, _WIKI_LIST_KEEP) for p in pages if isinstance(p, dict)]
+
+
+@mcp.tool(
+    name="taiga_wiki_get",
+    annotations=ToolAnnotations(openWorldHint=True, readOnlyHint=True, idempotentHint=True),
+)
+async def taiga_wiki_get(wiki_page_id: int) -> dict[str, Any]:
+    """Get a wiki page by id with full content."""
+
+    async with get_taiga_client() as client:
+        page = await client.get_wiki_page(wiki_page_id)
+    return _slice(page, _WIKI_FULL_KEEP)
+
+
+@mcp.tool(
+    name="taiga_wiki_get_by_slug",
+    annotations=ToolAnnotations(openWorldHint=True, readOnlyHint=True, idempotentHint=True),
+)
+async def taiga_wiki_get_by_slug(
+    wiki_slug: str,
+    project_id: int | None = None,
+    project_slug: str | None = None,
+) -> dict[str, Any]:
+    """Get a wiki page by its slug. Provide project_id, or project_slug, or rely on TAIGA_PROJECT_ID / TAIGA_PROJECT_SLUG."""
+
+    async with get_taiga_client() as client:
+        if project_id is not None:
+            resolved = project_id
+        elif project_slug is not None:
+            proj = await client.get_project_by_slug(project_slug)
+            rid = proj.get("id")
+            if not isinstance(rid, int):
+                raise TaigaAPIError("Unable to resolve project id from project_slug")
+            resolved = int(rid)
+        else:
+            resolved = await _resolve_project_scope(client, project_id=None, project_slug=None)
+        page = await client.get_wiki_page_by_slug(project_id=resolved, slug=wiki_slug)
+    return _slice(page, _WIKI_FULL_KEEP)
+
+
+@mcp.tool(
+    name="taiga_wiki_create",
+    annotations=ToolAnnotations(openWorldHint=True, idempotentHint=False, destructiveHint=False),
+)
+async def taiga_wiki_create(
+    project_id: int,
+    slug: str,
+    content: str,
+    watchers: list[int] | None = None,
+) -> dict[str, Any]:
+    """Create a wiki page (project, slug, and content are required; optional watcher user ids)."""
+
+    payload: dict[str, Any] = {"project": project_id, "slug": slug, "content": content}
+    if watchers is not None:
+        payload["watchers"] = watchers
+    async with get_taiga_client() as client:
+        page = await client.create_wiki_page(payload)
+    return _slice(page, _WIKI_FULL_KEEP)
+
+
+@mcp.tool(
+    name="taiga_wiki_update",
+    annotations=ToolAnnotations(openWorldHint=True, idempotentHint=False, destructiveHint=False),
+)
+async def taiga_wiki_update(
+    wiki_page_id: int,
+    content: str | None | _UnsetType = UNSET,
+    subject: str | None | _UnsetType = UNSET,
+    slug: str | None | _UnsetType = UNSET,
+    version: int | None | _UnsetType = UNSET,
+) -> dict[str, Any]:
+    """Update a wiki page (partial). Omitted `version` uses the current version from the server (optimistic locking)."""
+
+    async with get_taiga_client() as client:
+        existing = await client.get_wiki_page(wiki_page_id)
+        payload: dict[str, Any] = {}
+        if content is not UNSET:
+            payload["content"] = content
+        if subject is not UNSET:
+            payload["subject"] = subject
+        if slug is not UNSET:
+            payload["slug"] = slug
+        if not any(k in payload for k in ("content", "subject", "slug")):
+            raise ValueError("At least one of content, subject, or slug must be provided")
+        if version is UNSET or version is None:
+            v0 = existing.get("version")
+            if v0 is None:
+                raise TaigaAPIError("Unable to resolve version for wiki page update")
+            try:
+                payload["version"] = int(v0)
+            except (TypeError, ValueError):
+                raise TaigaAPIError("Unable to resolve version for wiki page update") from None
+        else:
+            payload["version"] = int(version)
+        try:
+            updated = await client.update_wiki_page(wiki_page_id, payload)
+        except TaigaAPIError as exc:
+            if exc.status_code == 409:
+                latest = await client.get_wiki_page(wiki_page_id)
+                latest_version = latest.get("version")
+                raise ValueError(
+                    f"Conflict updating wiki page {wiki_page_id}: latest version is {latest_version}"
+                ) from exc
+            raise
+    return _slice(updated, _WIKI_FULL_KEEP)
+
+
+async def taiga_wiki_delete(wiki_page_id: int) -> dict[str, Any]:
+    """Delete a wiki page (DESTRUCTIVE, cannot be undone in Taiga)."""
+
+    async with get_taiga_client() as client:
+        await client.delete_wiki_page(wiki_page_id)
+    return {"id": wiki_page_id, "deleted": True}
+
+
+if DESTRUCTIVE_ENABLED:
+    taiga_wiki_delete = mcp.tool(
+        name="taiga_wiki_delete",
+        annotations=ToolAnnotations(openWorldHint=True, idempotentHint=True, destructiveHint=True),
+    )(taiga_wiki_delete)
+
+
+@mcp.tool(
     name="taiga_milestones_list",
     annotations=ToolAnnotations(openWorldHint=True, readOnlyHint=True, idempotentHint=True),
 )
 async def taiga_milestones_list(
     project_id: int | None = None,
+    project_slug: str | None = None,
     search: str | None | _UnsetType = UNSET,
 ) -> list[dict[str, Any]]:
     """List milestones for a project with optional search filtering."""
@@ -2942,7 +3440,9 @@ async def taiga_milestones_list(
     search_filter = None if search is UNSET else search
 
     async with get_taiga_client() as client:
-        resolved_project_id = await _require_project_id(client, project_id)
+        resolved_project_id = await _resolve_project_scope(
+            client, project_id=project_id, project_slug=project_slug
+        )
         milestones = await client.list_milestones(resolved_project_id)
 
     keep = (
@@ -3173,6 +3673,75 @@ async def openapi_schema(_):
                 "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": json_object_schema}}}},
             }
         },
+        "/actions/list_wiki": {
+            "get": {
+                "operationId": "listWiki",
+                "parameters": [
+                    {
+                        "name": "project_id",
+                        "in": "query",
+                        "required": False,
+                        "schema": {"type": "integer"},
+                        "description": "If omitted, uses TAIGA_PROJECT_ID or TAIGA_PROJECT_SLUG / slug.",
+                    },
+                    {
+                        "name": "slug",
+                        "in": "query",
+                        "required": False,
+                        "schema": {"type": "string"},
+                        "description": "Project slug when project_id is omitted.",
+                    },
+                ],
+                "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": json_object_schema}}}},
+            }
+        },
+        "/actions/get_wiki": {
+            "get": {
+                "operationId": "getWiki",
+                "parameters": [
+                    {"name": "wiki_page_id", "in": "query", "required": True, "schema": {"type": "integer"}},
+                ],
+                "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": json_object_schema}}}},
+            }
+        },
+        "/actions/get_wiki_by_slug": {
+            "get": {
+                "operationId": "getWikiBySlug",
+                "parameters": [
+                    {
+                        "name": "wikipage_slug",
+                        "in": "query",
+                        "required": False,
+                        "schema": {"type": "string"},
+                        "description": "Wiki page slug (alias: slug).",
+                    },
+                    {
+                        "name": "slug",
+                        "in": "query",
+                        "required": False,
+                        "schema": {"type": "string"},
+                        "description": "Alias for wikipage_slug if wikipage_slug is not set.",
+                    },
+                    {"name": "project_id", "in": "query", "required": False, "schema": {"type": "integer"}},
+                    {"name": "project_slug", "in": "query", "required": False, "schema": {"type": "string"}},
+                ],
+                "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": json_object_schema}}}},
+            }
+        },
+        "/actions/create_wiki": {
+            "post": {
+                "operationId": "createWiki",
+                "requestBody": {"required": True, "content": {"application/json": {"schema": json_object_schema}}},
+                "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": json_object_schema}}}},
+            }
+        },
+        "/actions/update_wiki": {
+            "post": {
+                "operationId": "updateWiki",
+                "requestBody": {"required": True, "content": {"application/json": {"schema": json_object_schema}}},
+                "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": json_object_schema}}}},
+            }
+        },
     }
 
     if DESTRUCTIVE_ENABLED:
@@ -3204,6 +3773,13 @@ async def openapi_schema(_):
         paths["/actions/delete_issue"] = {
             "post": {
                 "operationId": "deleteIssue",
+                "requestBody": {"required": True, "content": {"application/json": {"schema": json_object_schema}}},
+                "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": json_object_schema}}}},
+            }
+        }
+        paths["/actions/delete_wiki"] = {
+            "post": {
+                "operationId": "deleteWiki",
                 "requestBody": {"required": True, "content": {"application/json": {"schema": json_object_schema}}},
                 "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": json_object_schema}}}},
             }
@@ -3262,6 +3838,11 @@ _routes = [
     Route("/actions/update_task", _update_task_action, methods=["POST"]),
     Route("/actions/create_issue", _create_issue_action, methods=["POST"]),
     Route("/actions/update_issue", _update_issue_action, methods=["POST"]),
+    Route("/actions/list_wiki", _list_wiki_action, methods=["GET"]),
+    Route("/actions/get_wiki", _get_wiki_action, methods=["GET"]),
+    Route("/actions/get_wiki_by_slug", _get_wiki_by_slug_action, methods=["GET"]),
+    Route("/actions/create_wiki", _create_wiki_action, methods=["POST"]),
+    Route("/actions/update_wiki", _update_wiki_action, methods=["POST"]),
     Mount("/sse", app=sse_subapp),
     Mount("/mcp", app=streamable_http_subapp),
 ]
@@ -3273,6 +3854,7 @@ if DESTRUCTIVE_ENABLED:
             Route("/actions/delete_epic", _delete_epic_action, methods=["POST"]),
             Route("/actions/delete_task", _delete_task_action, methods=["POST"]),
             Route("/actions/delete_issue", _delete_issue_action, methods=["POST"]),
+            Route("/actions/delete_wiki", _delete_wiki_action, methods=["POST"]),
         ]
     )
 

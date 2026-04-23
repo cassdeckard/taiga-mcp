@@ -98,9 +98,9 @@
   - `POST /actions/create_issue` / `update_issue` / `delete_issue` → manage issues (`project_id`, `subject`, optional `description`, `status`, `priority`, `severity`, `type`, `assigned_to`, `tags`).
 - Error model: JSON `{ "error": "..." }` payloads with 4xx for validation/Taiga errors and 500 for unexpected failures (also logged server-side).
 - Helper scripts (require `ACTION_PROXY_API_KEY` and `TAIGA_PROXY_BASE_URL` to be set):
-  - `\.\.chat-venv\Scripts\python.exe scripts/actions_proxy_client.py --pretty list-projects`
-  - `\.\.chat-venv\Scripts\python.exe scripts/actions_proxy_client.py get-project --project-id <ID>`
-  - `\.\.chat-venv\Scripts\python.exe scripts/actions_proxy_client.py get-project-by-slug --slug <slug>`
+  - `\.\.venv\Scripts\python.exe scripts/actions_proxy_client.py --pretty list-projects`
+  - `\.\.venv\Scripts\python.exe scripts/actions_proxy_client.py get-project --project-id <ID>`
+  - `\.\.venv\Scripts\python.exe scripts/actions_proxy_client.py get-project-by-slug --slug <slug>`
   - `powershell.exe -File scripts/actions-proxy.ps1 list-projects`
 - Raw curl samples:
   - `curl.exe -H "X-Api-Key: $env:ACTION_PROXY_API_KEY" "$env:TAIGA_PROXY_BASE_URL/actions/list_projects?search=beta"`
@@ -108,18 +108,18 @@
 
 ## Local Development Workflow
 - **Prerequisites**
-  - Python 3.11 (project uses a `.chat-venv` virtual environment by default).
+  - Python 3.11 (project uses a `.venv` virtual environment by default).
   - Docker Desktop for container builds.
   - Azure CLI for deployment automation.
   - GHCR authentication (`docker login ghcr.io`).
 - **Install dependencies**
-  - `python -m venv .chat-venv`
-  - `.\.chat-venv\Scripts\python.exe -m pip install -r requirements.txt`
+  - `python -m venv .venv` then activate the venv (Windows: `.\.venv\Scripts\Activate.ps1`; Linux/macOS: `source .venv/bin/activate`)
+  - `python -m pip install -r requirements.txt` (add `-r requirements-dev.txt` to run the test suite). Without activating, use `.\.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on Linux/macOS in place of `python`.
 - **Configure environment**
   - `copy .env.example .env` (PowerShell: `Copy-Item .env.example .env`) and update the values to point at your Taiga instance.
 - **Run the server locally**
-  - `.\.chat-venv\Scripts\uvicorn.exe app:app --host 127.0.0.1 --port 8010`
-  - Streamable probe: `.\.chat-venv\Scripts\python.exe streamable_client.py http://127.0.0.1:8010/mcp --message "hello local"`
+  - `.\.venv\Scripts\uvicorn.exe app:app --host 127.0.0.1 --port 8010`
+  - Streamable probe: `.\.venv\Scripts\python.exe streamable_client.py http://127.0.0.1:8010/mcp --message "hello local"`
 - **SSE manual test**
   - `curl.exe -sN -H "Accept: text/event-stream" http://127.0.0.1:8010/sse/`
 
@@ -172,7 +172,7 @@
 
 ## Verification Checklist
 - Streamable HTTP smoke test:
-  - `\.\.chat-venv\Scripts\python.exe streamable_client.py $env:MCP_URL --message "ping"`
+  - `\.\.venv\Scripts\python.exe streamable_client.py $env:MCP_URL --message "ping"`
 - SSE availability test:
   - `curl.exe -sN -H "Accept: text/event-stream" "$env:TAIGA_PROXY_BASE_URL/sse/" --max-time 5`
 - Azure logs review (if deployed to ACA):
@@ -188,9 +188,9 @@
 - After updating secrets, Azure Container Apps restarts the revision; allow 1–2 minutes before retesting endpoints.
 
 ## Testing
-- Install dev dependencies: `python -m pip install -r requirements.txt pytest` (from the `.chat-venv` environment).
+- Install dev dependencies: `python -m pip install -r requirements-dev.txt` (from the `.venv` environment; includes `requirements.txt` plus pytest).
 - Run the Python unit suite: `pytest` (covers `/actions/*` auth, validation, and Taiga error handling via fakes).
-- Smoke test the helper CLI locally: `.\.chat-venv\Scripts\python.exe scripts/actions_proxy_client.py --help`.
+- Smoke test the helper CLI locally: `.\.venv\Scripts\python.exe scripts/actions_proxy_client.py --help`.
 - PowerShell validation: `powershell.exe -File scripts/actions-proxy.ps1 list-projects -BaseUrl http://127.0.0.1:8010 -ApiKey local-test` when the server is running with a dummy key.
 
 ## Request Payload Reference

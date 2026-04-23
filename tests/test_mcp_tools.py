@@ -184,6 +184,60 @@ class DummyToolClient:
     async def list_milestones(self, project_id: int) -> list[dict[str, Any]]:
         return [m for m in self.milestones if m.get("project") == project_id]
 
+    async def list_wiki_pages(self, project_id: int) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": 40,
+                "slug": "home",
+                "project": project_id,
+                "subject": "Home",
+                "version": 1,
+                "created_date": "2025-01-01",
+                "modified_date": "2025-01-02",
+                "content": "full text",
+            }
+        ]
+
+    async def get_wiki_page(self, wiki_id: int) -> dict[str, Any]:
+        return {
+            "id": wiki_id,
+            "slug": "p",
+            "project": 3,
+            "content": "body",
+            "version": 2,
+            "subject": "Subj",
+            "created_date": "a",
+            "modified_date": "b",
+        }
+
+    async def get_wiki_page_by_slug(self, *, project_id: int, slug: str) -> dict[str, Any]:
+        return {
+            "id": 41,
+            "slug": slug,
+            "project": project_id,
+            "content": "by slug",
+            "version": 1,
+            "subject": "S",
+            "created_date": "a",
+            "modified_date": "b",
+        }
+
+    async def create_wiki_page(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": 100,
+            **payload,
+            "version": 1,
+            "created_date": "a",
+            "modified_date": "b",
+        }
+
+    async def update_wiki_page(self, wiki_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        base = await self.get_wiki_page(wiki_id)
+        return {**base, **payload}
+
+    async def delete_wiki_page(self, wiki_id: int) -> None:
+        return None
+
     async def list_project_users(self, project_id: int) -> list[dict[str, Any]]:
         return list(self.project_users.get(project_id, []))
 
@@ -306,3 +360,23 @@ async def test_taiga_tasks_create_rejects_bad_due_date(tool_client: DummyToolCli
             subject="Invalid date",
             due_date="21-11-2025",
         )
+
+
+@pytest.mark.anyio("asyncio")
+async def test_taiga_wiki_list_omits_content(tool_client: DummyToolClient):
+    rows = await app.taiga_wiki_list(project_id=3)
+    assert "content" not in rows[0]
+    assert rows[0]["slug"] == "home"
+
+
+@pytest.mark.anyio("asyncio")
+async def test_taiga_wiki_get_by_slug(tool_client: DummyToolClient):
+    page = await app.taiga_wiki_get_by_slug(wiki_slug="readme", project_id=3)
+    assert page["slug"] == "readme"
+    assert page["content"] == "by slug"
+
+
+@pytest.mark.anyio("asyncio")
+async def test_taiga_wiki_update_sets_version_from_existing(tool_client: DummyToolClient):
+    out = await app.taiga_wiki_update(wiki_page_id=40, content="patched")
+    assert out["content"] == "patched"

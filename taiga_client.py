@@ -400,6 +400,31 @@ class TaigaClient:
         data = await self._request("GET", "/milestones", params=params)
         return list(data)
 
+    async def list_wiki_pages(self, project_id: int) -> list[dict[str, Any]]:
+        params = {"project": project_id}
+        data = await self._request("GET", "/wiki", params=params)
+        return list(data)
+
+    async def get_wiki_page(self, wiki_id: int) -> dict[str, Any]:
+        data = await self._request("GET", f"/wiki/{wiki_id}")
+        return dict(data)
+
+    async def get_wiki_page_by_slug(self, *, project_id: int, slug: str) -> dict[str, Any]:
+        params = {"slug": slug, "project": project_id}
+        data = await self._request("GET", "/wiki/by_slug", params=params)
+        return dict(data)
+
+    async def create_wiki_page(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        data = await self._request("POST", "/wiki", json=payload)
+        return dict(data)
+
+    async def update_wiki_page(self, wiki_id: int, payload: Mapping[str, Any]) -> dict[str, Any]:
+        data = await self._request("PATCH", f"/wiki/{wiki_id}", json=payload)
+        return dict(data)
+
+    async def delete_wiki_page(self, wiki_id: int) -> None:
+        await self._request("DELETE", f"/wiki/{wiki_id}")
+
 
 @asynccontextmanager
 async def get_taiga_client() -> AsyncIterator[TaigaClient]:

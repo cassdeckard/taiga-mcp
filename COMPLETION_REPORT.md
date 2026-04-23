@@ -195,7 +195,7 @@ All 17 CRUD methods present:
 **Start server:**
 ```bash
 cd taiga-mcp
-.\.chat-venv\Scripts\uvicorn.exe app:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\uvicorn.exe app:app --host 127.0.0.1 --port 8000
 ```
 
 **Test GET endpoints (action proxy):**
@@ -365,7 +365,7 @@ result = await session.call_tool("taiga.tasks.archive_or_close", {
 
 ```bash
 cd "c:\Users\JohnBlack\OneDrive - OFFSET3\Documents\GitHub\taiga-mcp"
-.\.chat-venv\Scripts\uvicorn.exe app:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\uvicorn.exe app:app --host 127.0.0.1 --port 8000
 ```
 
 Then test action proxy endpoints:

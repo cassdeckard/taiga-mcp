@@ -37,6 +37,12 @@ class DummyTaigaClient:
         self.issue_updates: list[tuple[int, dict]] = []
         self.deleted_issue_ids: list[int] = []
         self.user_id = 123
+        self.wiki_pages_by_project: dict[int, list[dict]] = {}
+        self.wiki_details: dict[int, dict] = {}
+        self.wiki_by_slug: dict[tuple[int, str], dict] = {}
+        self.wiki_created: list[dict] = []
+        self.wiki_updates: list[tuple[int, dict]] = []
+        self.deleted_wiki_ids: list[int] = []
 
     async def list_projects(self, params=None) -> list[dict]:
         error = self.raise_map.get("list_projects")
@@ -305,6 +311,53 @@ class DummyTaigaClient:
             raise error
         self.deleted_issue_ids.append(issue_id)
 
+    async def list_wiki_pages(self, project_id: int) -> list[dict]:
+        return list(self.wiki_pages_by_project.get(project_id, []))
+
+    async def get_wiki_page(self, wiki_id: int) -> dict:
+        return dict(
+            self.wiki_details.get(
+                wiki_id,
+                {"id": wiki_id, "version": 1, "project": 1, "slug": "p", "content": "body", "subject": "S"},
+            )
+        )
+
+    async def get_wiki_page_by_slug(self, *, project_id: int, slug: str) -> dict:
+        return dict(
+            self.wiki_by_slug.get(
+                (project_id, slug),
+                {
+                    "id": 7,
+                    "slug": slug,
+                    "project": project_id,
+                    "version": 2,
+                    "content": "c",
+                    "subject": "Subj",
+                },
+            )
+        )
+
+    async def create_wiki_page(self, payload: dict) -> dict:
+        self.wiki_created.append(payload)
+        return {
+            "id": 99,
+            "slug": payload["slug"],
+            "project": payload["project"],
+            "content": payload["content"],
+            "version": 1,
+            "created_date": "2025-10-01T12:00:00Z",
+            "modified_date": "2025-10-01T12:00:00Z",
+            "subject": payload.get("subject", "S"),
+        }
+
+    async def update_wiki_page(self, wiki_id: int, payload: dict) -> dict:
+        self.wiki_updates.append((wiki_id, payload))
+        ex = self.wiki_details.get(wiki_id, {"id": wiki_id, "version": 1, "project": 1, "slug": "p", "content": ""})
+        return {**ex, **payload}
+
+    async def delete_wiki_page(self, wiki_id: int) -> None:
+        self.deleted_wiki_ids.append(wiki_id)
+
 
 @pytest.fixture()
 def proxy_client(monkeypatch):
@@ -321,15 +374,17 @@ def proxy_client(monkeypatch):
     async def fake_lifespan(_app):
         yield
 
-    monkeypatch.setattr(app.app.router, "lifespan_context", fake_lifespan)
+    # Use the inner Starlette app: the module-level `app` is ASGI wrapper middleware
+    # without a .router; tests need starlette_app for lifespan and routes.
+    monkeypatch.setattr(app.starlette_app.router, "lifespan_context", fake_lifespan)
 
-    with TestClient(app.app) as client:
+    with TestClient(app.starlette_app) as client:
         yield client, fake_client
 
 
 def test_missing_api_key_returns_401(monkeypatch):
     monkeypatch.setenv("ACTION_PROXY_API_KEY", "secret")
-    with TestClient(app.app) as client:
+    with TestClient(app.starlette_app) as client:
         response = client.get("/actions/list_projects")
     assert response.status_code == 401
     assert response.json()["error"] == "Missing X-Api-Key header"
@@ -738,3 +793,80 @@ def test_delete_issue_success(proxy_client):
 
     assert response.status_code == 200
     assert fake_client.deleted_issue_ids == [19]
+
+
+def test_list_wiki_success(proxy_client):
+    client, fake_client = proxy_client
+    fake_client.wiki_pages_by_project[2] = [
+        {
+            "id": 1,
+            "slug": "home",
+            "project": 2,
+            "subject": "Home",
+            "version": 1,
+            "created_date": "2025-01-01",
+            "modified_date": "2025-01-02",
+            "content": "full",
+        }
+    ]
+    response = client.get(
+        "/actions/list_wiki?project_id=2",
+        headers={"X-Api-Key": "secret"},
+    )
+    assert response.status_code == 200
+    assert "content" not in response.json()["wiki_pages"][0]
+
+
+def test_get_wiki_success(proxy_client):
+    client, fake_client = proxy_client
+    fake_client.wiki_details[5] = {
+        "id": 5,
+        "slug": "p",
+        "project": 1,
+        "content": "hello",
+        "version": 3,
+        "subject": "T",
+        "created_date": "a",
+        "modified_date": "b",
+    }
+    response = client.get(
+        "/actions/get_wiki?wiki_page_id=5",
+        headers={"X-Api-Key": "secret"},
+    )
+    assert response.status_code == 200
+    assert response.json()["wiki_page"]["content"] == "hello"
+
+
+def test_create_wiki_success(proxy_client):
+    client, fake_client = proxy_client
+    response = client.post(
+        "/actions/create_wiki",
+        headers={"X-Api-Key": "secret"},
+        json={"project_id": 2, "slug": "new-page", "content": "Hello"},
+    )
+    assert response.status_code == 200
+    assert fake_client.wiki_created[0]["slug"] == "new-page"
+
+
+def test_update_wiki_success(proxy_client):
+    client, fake_client = proxy_client
+    fake_client.wiki_details[10] = {"id": 10, "version": 4, "content": "old", "slug": "s", "project": 1}
+    response = client.post(
+        "/actions/update_wiki",
+        headers={"X-Api-Key": "secret"},
+        json={"wiki_page_id": 10, "content": "new body"},
+    )
+    assert response.status_code == 200
+    assert fake_client.wiki_updates[0][1]["version"] == 4
+    assert fake_client.wiki_updates[0][1]["content"] == "new body"
+
+
+def test_delete_wiki_success(proxy_client):
+    client, fake_client = proxy_client
+    response = client.post(
+        "/actions/delete_wiki",
+        headers={"X-Api-Key": "secret"},
+        json={"wiki_page_id": 21},
+    )
+    assert response.status_code == 200
+    assert fake_client.deleted_wiki_ids == [21]
